@@ -1,0 +1,330 @@
+// ===============================================
+//  EVE-LITE: SINGLE FILE CHAOS EDITION (C3 MODE)
+// ===============================================
+
+import express from "express";
+import http from "http";
+import { WebSocketServer } from "ws";
+import bcrypt from "bcrypt";
+import cookieParser from "cookie-parser";
+import { v4 as uuidv4 } from "uuid";
+
+// ===============================
+//  EMBEDDED HTML (AS A STRING)
+// ===============================
+const INDEX_HTML = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <title>EVE Lite</title>
+  <style>
+    body { margin: 0; background: #000; color: #fff; font-family: sans-serif; }
+    #ui { position: absolute; top: 10px; left: 10px; z-index: 10; }
+    canvas { display: block; }
+    input, button { margin: 2px; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div id="auth">
+      <input id="username" placeholder="username" />
+      <input id="password" type="password" placeholder="password" />
+      <button id="signupBtn">Sign up</button>
+      <button id="loginBtn">Log in</button>
+      <div id="authMsg"></div>
+    </div>
+    <div id="info" style="display:none;">
+      <div id="playerInfo"></div>
+      <div>WASD / arrows to move</div>
+    </div>
+  </div>
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script src="/client.js"></script>
+</body>
+</html>
+`;
+
+// ===============================
+//  EMBEDDED CLIENT JS
+// ===============================
+const CLIENT_JS = `
+let me = null;
+let universe = null;
+let ws = null;
+let myPos = { x: 0, y: 0, z: 50 };
+let players = [];
+
+const usernameInput = document.getElementById("username");
+const passwordInput = document.getElementById("password");
+const signupBtn = document.getElementById("signupBtn");
+const loginBtn = document.getElementById("loginBtn");
+const authMsg = document.getElementById("authMsg");
+const authDiv = document.getElementById("auth");
+const infoDiv = document.getElementById("info");
+const playerInfoDiv = document.getElementById("playerInfo");
+
+signupBtn.onclick = async () => {
+  const username = usernameInput.value.trim();
+  const password = passwordInput.value.trim();
+  const res = await fetch("/api/signup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password })
+  });
+  const data = await res.json();
+  authMsg.textContent = data.ok ? "Signed up! Now log in." : data.error;
+};
+
+loginBtn.onclick = async () => {
+  const username = usernameInput.value.trim();
+  const password = passwordInput.value.trim();
+  const res = await fetch("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password })
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    authMsg.textContent = data.error;
+    return;
+  }
+  authMsg.textContent = "Logged in as " + data.username;
+  await loadMe();
+  connectWS();
+};
+
+async function loadMe() {
+  const res = await fetch("/api/me");
+  if (!res.ok) return;
+  const data = await res.json();
+  me = data;
+  universe = data.universe;
+  myPos = data.position || myPos;
+  authDiv.style.display = "none";
+  infoDiv.style.display = "block";
+  playerInfoDiv.textContent =
+    \`User: \${me.username} | Credits: \${me.credits} | Ship: \${me.ship.type}\`;
+}
+
+function connectWS() {
+  if (!me) return;
+  ws = new WebSocket(\`ws://\${location.host}?u=\${encodeURIComponent(me.username)}\`);
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.type === "universe") {
+      universe = msg.universe;
+    } else if (msg.type === "players") {
+      players = msg.players;
+    }
+  };
+}
+
+// THREE.js scene
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+
+const camera = new THREE.PerspectiveCamera(
+  75,
+  window.innerWidth / window.innerHeight,
+  0.1,
+  1000
+);
+camera.position.z = 100;
+
+const renderer = new THREE.WebGLRenderer();
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+// Ship
+const shipGeom = new THREE.ConeGeometry(2, 6, 8);
+const shipMat = new THREE.MeshBasicMaterial({ color: 0x00ffcc });
+const shipMesh = new THREE.Mesh(shipGeom, shipMat);
+shipGeom.rotateX(Math.PI / 2);
+scene.add(shipMesh);
+
+// Stars
+for (let i = 0; i < 500; i++) {
+  const starGeom = new THREE.SphereGeometry(0.2, 4, 4);
+  const starMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const star = new THREE.Mesh(starGeom, starMat);
+  star.position.set(
+    (Math.random() - 0.5) * 400,
+    (Math.random() - 0.5) * 400,
+    (Math.random() - 0.5) * 400
+  );
+  scene.add(star);
+}
+
+// Input
+const keys = {};
+window.addEventListener("keydown", (e) => (keys[e.key] = true));
+window.addEventListener("keyup", (e) => (keys[e.key] = false));
+
+function handleInput() {
+  const speed = 0.8;
+  let dx = 0, dy = 0, dz = 0;
+  if (keys["w"] || keys["ArrowUp"]) dy += speed;
+  if (keys["s"] || keys["ArrowDown"]) dy -= speed;
+  if (keys["a"] || keys["ArrowLeft"]) dx -= speed;
+  if (keys["d"] || keys["ArrowRight"]) dx += speed;
+
+  myPos.x += dx;
+  myPos.y += dy;
+  myPos.z += dz;
+
+  if (ws && ws.readyState === WebSocket.OPEN && (dx || dy || dz)) {
+    ws.send(JSON.stringify({ type: "move", dx, dy, dz }));
+  }
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  handleInput();
+
+  shipMesh.position.set(myPos.x, myPos.y, myPos.z);
+  camera.position.x = myPos.x;
+  camera.position.y = myPos.y + 20;
+  camera.position.z = myPos.z + 40;
+  camera.lookAt(shipMesh.position);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+`;
+
+// ===============================
+//  UNIVERSE GENERATOR
+// ===============================
+function generateUniverse() {
+  const systems = [];
+  for (let i = 0; i < 10; i++) {
+    systems.push({
+      id: `SYS-${i}`,
+      name: `System ${i}`,
+      x: (Math.random() - 0.5) * 1000,
+      y: (Math.random() - 0.5) * 1000,
+      z: (Math.random() - 0.5) * 1000
+    });
+  }
+  return { systems };
+}
+
+// ===============================
+//  SERVER SETUP
+// ===============================
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server });
+
+app.use(express.json());
+app.use(cookieParser());
+
+// In-memory DB
+const users = new Map();
+const sessions = new Map();
+const players = new Map();
+
+const universe = generateUniverse();
+
+// Serve HTML
+app.get("/", (req, res) => res.send(INDEX_HTML));
+
+// Serve client JS
+app.get("/client.js", (req, res) => {
+  res.setHeader("Content-Type", "application/javascript");
+  res.send(CLIENT_JS);
+});
+
+// Signup
+app.post("/api/signup", async (req, res) => {
+  const { username, password } = req.body;
+  if (users.has(username)) return res.json({ error: "User exists" });
+
+  const hash = await bcrypt.hash(password, 10);
+  users.set(username, { passwordHash: hash, credits: 1000, ship: { type: "starter", hp: 100 } });
+
+  res.json({ ok: true });
+});
+
+// Login
+app.post("/api/login", async (req, res) => {
+  const { username, password } = req.body;
+  const user = users.get(username);
+  if (!user) return res.json({ error: "Invalid credentials" });
+
+  const match = await bcrypt.compare(password, user.passwordHash);
+  if (!match) return res.json({ error: "Invalid credentials" });
+
+  const sid = uuidv4();
+  sessions.set(sid, username);
+  res.cookie("sid", sid, { httpOnly: true });
+
+  res.json({ ok: true, username });
+});
+
+// Auth middleware
+function requireAuth(req, res, next) {
+  const sid = req.cookies.sid;
+  if (!sid || !sessions.has(sid)) return res.status(401).json({ error: "Not logged in" });
+  req.username = sessions.get(sid);
+  next();
+}
+
+// Player data
+app.get("/api/me", requireAuth, (req, res) => {
+  const user = users.get(req.username);
+  const pos = players.get(req.username) || { x: 0, y: 0, z: 0 };
+
+  res.json({
+    username: req.username,
+    credits: user.credits,
+    ship: user.ship,
+    position: pos,
+    universe
+  });
+});
+
+// WebSocket movement
+wss.on("connection", (ws, req) => {
+  const params = new URLSearchParams(req.url.replace(/^.*\?/, ""));
+  const username = params.get("u");
+
+  if (!username || !users.has(username)) return ws.close();
+
+  if (!players.has(username)) players.set(username, { x: 0, y: 0, z: 0 });
+
+  ws.username = username;
+
+  ws.on("message", (msg) => {
+    const data = JSON.parse(msg.toString());
+    if (data.type === "move") {
+      const p = players.get(username);
+      p.x += data.dx || 0;
+      p.y += data.dy || 0;
+      p.z += data.dz || 0;
+      broadcastState();
+    }
+  });
+
+  ws.send(JSON.stringify({ type: "universe", universe }));
+  broadcastState();
+});
+
+function broadcastState() {
+  const snapshot = [...players.entries()].map(([username, pos]) => ({ username, ...pos }));
+  const msg = JSON.stringify({ type: "players", players: snapshot });
+
+  for (const client of wss.clients) {
+    if (client.readyState === 1) client.send(msg);
+  }
+}
+
+// Start server
+server.listen(3000, () => console.log("EVE-Lite running at http://localhost:3000"));
